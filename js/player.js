@@ -9,6 +9,30 @@
   const WAVE = { EIGHTBIT: "8-BIT", FOURBIT: "4-BIT" };
   const fmt = n => n.toLocaleString("en-US");
 
+  // The page's own bar (Clay, 2026-12-19): out of sight while the site's menu is on screen, then it slides in and
+  // follows, as on /hot-mess/. On WordPress the block's top padding becomes the menu's real height (81 px on a
+  // computer, 141 px when the menu wraps, 70 px on a phone), so no empty band is left under it, and the bar sits below
+  // the WordPress toolbar whenever that toolbar is fixed (signed in). Its own try, so the player runs whatever happens.
+  try {
+    const bar = $("#s3kBar"), menu = document.getElementById("masthead"), root = document.getElementById("s3k");
+    let barTop = 0;
+    const follow = () => bar.classList.toggle("show", menu ? barTop + 1 >= menu.getBoundingClientRect().bottom : scrollY > 0);
+    const fit = () => {
+      const toolbar = document.getElementById("wpadminbar");
+      barTop = toolbar && getComputedStyle(toolbar).position === "fixed" ? toolbar.offsetHeight : 0;
+      const css = document.documentElement.style;
+      css.setProperty("--s3kBarTop", barTop + "px");
+      css.setProperty("--s3kBarOff", (barTop + bar.offsetHeight) + "px");
+      if (menu && root) root.style.paddingTop = Math.max(0, Math.round(menu.getBoundingClientRect().bottom - root.getBoundingClientRect().top)) + "px";
+      follow();
+    };
+    fit();
+    addEventListener("scroll", follow, { passive: true });
+    addEventListener("resize", fit);
+    addEventListener("load", fit, { once: true });
+    if (window.ResizeObserver) new ResizeObserver(fit).observe(menu || bar);
+  } catch (e) { console.warn("Page bar", e); }
+
   const canvas = $("#glass");
   let glass = null, ticket = 0;
   try { glass = window.S3KGlass(canvas); } catch (e) { console.warn("Still glass", e); }
@@ -37,7 +61,20 @@
     vol.setAttribute("aria-valuetext", db <= -59 ? "off" : db + " dB");
     if (master) master.gain.setTargetAtTime(db <= -59 ? 0 : Math.pow(10, db / 20), ac.currentTime, .03);
   }
-  function decode(bytes) { return ac.decodeAudioData(bytes); }
+  // Decoding needs no running context: before the first tap, an offline one decodes, so notes can be ready in
+  // memory before anyone touches a key (AudioBuffers play in any context). Each take remembers where its sound
+  // starts, so a key plays from its first sound, not from the encoder's silence.
+  let offline = null;
+  function decode(bytes) {
+    const ctx = ac || (offline ??= new (window.OfflineAudioContext || window.webkitOfflineAudioContext)(2, 1, 48000));
+    return ctx.decodeAudioData(bytes).then(buf => {
+      const d = buf.getChannelData(0), n = Math.min(d.length, Math.round(buf.sampleRate * .2));
+      let peak = 0; for (let i = 0; i !== n; i++) peak = Math.max(peak, Math.abs(d[i]));
+      let i = 0; while (n > i && peak * .03 >= Math.abs(d[i])) i++;
+      buf.onset = Math.max(0, i - Math.round(buf.sampleRate * .001)) / buf.sampleRate;
+      return buf;
+    });
+  }
   let useFlac = false;
   async function fetchTake(file) {
     const r = await fetch(AUDIO + file);
@@ -224,7 +261,12 @@
   });
   // Key presses are discrete plugin recordings. No oscillators or pitch resampling.
   const keyPanel = $("#pKeys"), board = $("#keyboard"), patches = $$(".patches button");
-  const bindings = [..."zsxdcvgbhnjmq2w3er5t6y7ui"];
+  // Musical typing as in every DAW: white keys on A to ', black keys on W E T Y U O P, Z and X change octave.
+  const typeCodes = ["KeyA","KeyW","KeyS","KeyE","KeyD","KeyF","KeyT","KeyG","KeyY","KeyH","KeyU","KeyJ",
+                     "KeyK","KeyO","KeyL","KeyP","Semicolon","Quote"];
+  const typeLabels = [..."awsedftgyhujkolp;'"];
+  let typeBase = 0;
+  const bindings = [];
   const names = ["C","C\u266f","D","D\u266f","E","F","F\u266f","G","G\u266f","A","A\u266f","B"];
   const keyNames = [], keys = [], voices = new Map(), samples = new Map();
   const hold=$("#hold");
@@ -243,7 +285,7 @@
   let patch = patches[0], keySerial = 0;
   let keyNote = matchMedia("(pointer:coarse)").matches
     ? "Touch several keys together or slide across them."
-    : "Hold Z, C and B on your keyboard for C major.";
+    : "Hold A, D and G for C major. Z and X change octave.";
   $("#note").textContent=keyNote;
   const patchInfo = {coreseven:[7,"SAW"], glasskeys:[29,"SINE"], floodlight:[3000,"SAW"]};
   function patchDisplay() {
@@ -293,11 +335,14 @@
   function quietPlayers(keepHold=false) {
     stopTrack(); ticket++; stopKnob(); stopShot(); quietKeys(keepHold);
   }
-  function sample(index) {
-    const file = "keys/"+patch.dataset.patch+"/"+(48+index)+".mp3";
+  // A computer keeps every preset's notes once loaded (75 notes, about 110 MB decoded); a phone keeps 40.
+  const keepNotes = matchMedia("(pointer:fine)").matches ? 80 : 40;
+  function sample(index, name) {
+    if (typeof name !== "string") name = patch.dataset.patch;      // also called as Array.map's callback
+    const file = "keys/"+name+"/"+(48+index)+".mp3";
     if (!samples.has(file)) {
       samples.set(file,fetchTake(file).catch(err=>{ samples.delete(file); throw err; }));
-      if (samples.size>30) samples.delete(samples.keys().next().value);
+      if (samples.size>keepNotes) samples.delete(samples.keys().next().value);
     }
     return samples.get(file);
   }
@@ -324,7 +369,9 @@
     loops.set(buffer,loop);
     return loop;
   }
+  let lastStrikeMs = null;
   async function strike(id,index,ready,at) {
+    const t0 = performance.now();
     if (keyPanel.hidden || index<0 || index>=keys.length) return;
     ensure();
     if (playing || fetching) stopTrack();
@@ -353,7 +400,8 @@
     if(v.held) Object.assign(v.src,sustain(buffer));
     else v.src.buffer=buffer;
     v.gain=ac.createGain(); v.gain.gain.value=.74; v.src.connect(v.gain); v.gain.connect(bus);
-    v.at=at ?? ac.currentTime; v.src.start(v.at); glass?.feed(analyser); lightKeys();
+    v.at=at ?? ac.currentTime; v.src.start(v.at, buffer.onset || 0); glass?.feed(analyser); lightKeys();
+    lastStrikeMs = performance.now() - t0;
     v.src.onended=()=>{
       if (voices.get(id)===v) { voices.delete(id); lightKeys(); }
       if (!voices.size && !knobOn && !shot) glass?.feed(null);
@@ -365,9 +413,7 @@
     const key=document.createElement("button"), name=names[i%12], black=name.includes("\u266f");
     keyNames.push(name+(3+Math.floor(i/12)));
     key.type="button"; key.dataset.index=i; key.className=black?"black":"white";
-    key.setAttribute("aria-label",bindings[i].toUpperCase()+" to play "+keyNames[i].replace("\u266f"," sharp "));
     key.title=keyNames[i];
-    if (bindings[i]) key.textContent=bindings[i].toUpperCase();
     if (i%12===0) key.dataset.c=keyNames[i];
     key.addEventListener("click", e=>{
       if (e.detail!==0) return;
@@ -376,6 +422,15 @@
     });
     keys.push(key); board.append(key);
   }
+  function labelKeys() {                     // the letters sit on the octave the typing keys play
+    keys.forEach((k,i)=>{
+      const t = i - typeBase, letter = t >= 0 && typeLabels.length > t ? typeLabels[t].toUpperCase() : "";
+      bindings[i] = letter;
+      k.textContent = letter;
+      k.setAttribute("aria-label", (letter ? letter + " to play " : "Play ") + keyNames[i].replace("\u266f"," sharp "));
+    });
+  }
+  labelKeys();
   const triad=$("#triad"), switches=$$("#octaves button"), shortcuts=$("#shortcuts");
   let base=0, compact, chordTimer, typing=true;
   function resetTriad() {
@@ -409,7 +464,7 @@
     }
   };
   function octave(offset) {
-    base=offset;
+    base=offset; typeBase=offset; labelKeys();
     $("#octaves").hidden=!compact;
     board.classList.toggle("compact",compact);
     switches.forEach((b,i)=>b.setAttribute("aria-pressed",String(base===12*i)));
@@ -439,10 +494,35 @@
     keyNote=typing?typingHint:"Click a key or slide across the keyboard.";
     $("#note").textContent=holding?holdHint:keyNote;
   };
+  // Every note of the shown preset is fetched and decoded ahead, four at a time, so a key plays the moment it is
+  // touched. It starts once the page has loaded and is idle, or at the first sign of a hand near the keyboard.
+  // A preset also starts loading when the pointer reaches its button, so a note played right after a switch is ready.
+  // The C major chord on the typing keys comes first, then the rest of their octave and a half, then the others.
+  const warmed = new Set();
+  function warmKeys(name) {
+    if (typeof name !== "string") name = patch.dataset.patch;
+    if (warmed.has(name)) return;
+    warmed.add(name);
+    const first=[0,4,7].map(i=>typeBase+i), rest=[...Array(keys.length).keys()].filter(i=>!first.includes(i));
+    const order=first.concat(rest.filter(i=>i>=typeBase), rest.filter(i=>typeBase>i));
+    const next=()=>{ if (!order.length) return; sample(order.shift(),name).catch(()=>warmed.delete(name)).then(next); };
+    for (let k=0;k!==4;k++) next();
+  }
+  // The idle preload waits until half the keyboard is on screen, so a phone that never scrolls to it never downloads
+  // its 2.4 MB (2026-12-20). On a computer the keyboard is in the first screen, so nothing changes there.
+  const soon = window.requestIdleCallback ? f=>requestIdleCallback(f,{timeout:2500}) : f=>setTimeout(f,1200);
+  const warmWhenSeen = () => {
+    if (!window.IntersectionObserver) { soon(warmKeys); return; }
+    const seen = new IntersectionObserver(list => { if (list.some(e => e.intersectionRatio > .45)) { seen.disconnect(); soon(warmKeys); } }, { threshold: .5 });
+    seen.observe(board);
+  };
+  if (document.readyState==="complete") warmWhenSeen(); else addEventListener("load",warmWhenSeen,{once:true});
+  for (const ev of ["pointerover","focusin","touchstart"]) $(".console").addEventListener(ev,()=>warmKeys(),{once:true,passive:true});
+  patches.forEach(b=>{ for (const ev of ["pointerover","focus"]) b.addEventListener(ev,()=>warmKeys(b.dataset.patch),{passive:true}); });
   patches.forEach(b=>b.onclick=()=>{
     quietPlayers(true); patch=b;
     patches.forEach(x=>x.setAttribute("aria-pressed",String(x===b)));
-    patchDisplay();
+    patchDisplay(); warmKeys();
   });
   const pointers=new Map();
   board.onpointerdown=e=>{
@@ -465,8 +545,16 @@
   document.addEventListener("keydown",e=>{
     if (e.key==="Escape" && holding) { quietKeys(); return; }
     if (!typing || e.repeat || e.altKey || e.metaKey || e.ctrlKey || e.target.matches("input,select,textarea,[contenteditable]") || keyPanel.hidden) return;
-    const i=bindings.indexOf(e.key.toLowerCase()), rect=board.getBoundingClientRect();
-    if(i<0 || rect.top>=innerHeight || rect.bottom<=0 || $(".film.full")) return;
+    const rect=board.getBoundingClientRect();
+    if(rect.top>=innerHeight || rect.bottom<=0 || $(".film.full")) return;
+    if (e.code==="KeyZ" || e.code==="KeyX") {
+      e.preventDefault();
+      const next = e.code==="KeyZ" ? 0 : 12;
+      if (next!==typeBase) { if (compact) octave(next); else { typeBase=next; labelKeys(); } say("Typing keys "+keyNames[typeBase]+" and up"); }
+      return;
+    }
+    const t=typeCodes.indexOf(e.code), i=t<0 ? -1 : typeBase+t;
+    if(t<0 || i>=keys.length) return;
     e.preventDefault(); strike(e.code,i);
   });
   document.addEventListener("keyup",e=>release(e.code));
@@ -751,11 +839,16 @@
     $("#total").textContent = fmt($("#notes").value * $("#cap").value);
   });
 
+  // A browser starts its audio only on a click or a key, and the first start takes about 50 ms (Chrome, measured
+  // 2026-12-20: the context is made in 20 ms and sounds 51 ms later). So the first click or key anywhere on the page
+  // wakes it, silently, and the first note does not wait. Nothing plays until a key or a play button asks.
+  for (const ev of ["pointerdown","keydown"]) document.addEventListener(ev, () => { try { ensure(); } catch (e) { /* the note itself retries */ } }, { once: true, capture: true, passive: true });
+
   /* test hook: what the glass hears right now (RMS in dB), whether the knob is running, the number shown */
   window.__s3k = () => { if (!analyser) return { on: false, shown: count.textContent, knob: Number(knobIn.value), glass: glass?.state() };
     const w = new Float32Array(analyser.fftSize); analyser.getFloatTimeDomainData(w);
     let m = 0; for (const x of w) m += x * x;
-    return { on: knobOn || !!shot || voices.size>0, notes:[...voices.values()].map(v=>keyNames[v.index]), ctx: ac.state, db: +(10 * Math.log10(m / w.length + 1e-12)).toFixed(1), shown: count.textContent, knob: Number(knobIn.value), glass: glass && glass.state() }; };
+    return { strikeMs: lastStrikeMs == null ? null : +lastStrikeMs.toFixed(1), ready: samples.size, on: knobOn || !!shot || voices.size>0, notes:[...voices.values()].map(v=>keyNames[v.index]), ctx: ac.state, db: +(10 * Math.log10(m / w.length + 1e-12)).toFixed(1), shown: count.textContent, knob: Number(knobIn.value), glass: glass && glass.state() }; };
 
   fetch(AUDIO + "audio.json").then(r => r.json()).then(m => {
     meta = m; wrap.disabled = playBtn.disabled = knobIn.disabled = false;
